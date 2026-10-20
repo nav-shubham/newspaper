@@ -1,0 +1,318 @@
+import os
+import re
+import sys
+import urllib.request
+import http.cookiejar
+from html.parser import HTMLParser
+
+if sys.stdout.encoding and sys.stdout.encoding.lower() != 'utf-8':
+    try:
+        sys.stdout.reconfigure(encoding='utf-8')
+    except Exception:
+        pass
+
+class LoksattaParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.links = []  # List of tuples: (date_str, drive_url, file_id)
+        self.current_date = None
+        self.date_pattern = re.compile(r'(\d{1,2}\s+[A-Za-z]{3}\s+\d{4})')
+        self.drive_pattern = re.compile(r'(?:drive|docs)\.google\.com/(?:file/d/|open\?id=)([A-Za-z0-9_-]+)')
+
+    def handle_starttag(self, tag, attrs):
+        if tag == 'a' and self.current_date:
+            attrs_dict = dict(attrs)
+            href = attrs_dict.get('href', '')
+            drive_match = self.drive_pattern.search(href)
+            if drive_match:
+                file_id = drive_match.group(1)
+                # Avoid duplicates
+                if not any(x[0] == self.current_date for x in self.links):
+                    self.links.append((self.current_date, href, file_id))
+                self.current_date = None
+
+    def handle_data(self, data):
+        data_clean = data.strip()
+        match = self.date_pattern.search(data_clean)
+        if match:
+            self.current_date = match.group(1)
+
+def get_html_content(url, local_fallback_file=None):
+    """Fetches HTML from URL, falls back to local file if fetch fails or requested."""
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+    }
+    
+    print(f"Attempting to fetch Loksatta download page from:\n{url}\n")
+    try:
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=15) as response:
+            return response.read().decode('utf-8', errors='ignore')
+    except Exception as e:
+        print(f"Network error or block encountered: {e}")
+        
+        # Check if local fallback is provided
+        if local_fallback_file and os.path.exists(local_fallback_file):
+            print(f"Falling back to local sample file: {local_fallback_file}\n")
+            with open(local_fallback_file, 'r', encoding='utf-8') as f:
+                return f.read()
+                
+        # Ask user for a local HTML file
+        print("\nCould not connect to the live website.")
+        local_path = input("Enter path to a local HTML file (or press Enter to exit): ").strip()
+        if local_path and os.path.exists(local_path):
+            with open(local_path, 'r', encoding='utf-8') as f:
+                return f.read()
+        else:
+            print("Exiting...")
+            sys.exit(1)
+
+def parse_selection(user_input, total_count, date_list):
+    """Parses user input range, comma separated indexes, keywords or date strings."""
+    user_input = user_input.strip().lower()
+    if not user_input:
+        return []
+    
+    if user_input == 'all':
+        return list(range(total_count))
+        
+    if user_input == 'latest':
+        return [0]
+        
+    # Match ranges like 1-5
+    range_match = re.match(r'^(\d+)\s*-\s*(\d+)$', user_input)
+    if range_match:
+        start = int(range_match.group(1)) - 1
+        end = int(range_match.group(2)) - 1
+        if 0 <= start < total_count and 0 <= end < total_count:
+            step = 1 if start <= end else -1
+            return list(range(start, end + step, step))
+            
+    # Match comma separated numbers like 1, 2, 5
+    if re.match(r'^[\d\s,]+$', user_input):
+        parts = [p.strip() for p in user_input.split(',')]
+        indices = []
+        for p in parts:
+            if p:
+                idx = int(p) - 1
+                if 0 <= idx < total_count:
+                    indices.append(idx)
+        return indices
+        
+    # Match exact date string (case and space insensitive)
+    for i, (date_str, _, _) in enumerate(date_list):
+        norm_date = re.sub(r'[^a-z0-9]', '', date_str.lower())
+        norm_input = re.sub(r'[^a-z0-9]', '', user_input)
+        if norm_date == norm_input:
+            return [i]
+            
+    return []
+
+def download_file_from_gdrive(file_id, dest_path):
+    """Downloads a public Google Drive file, handling confirmation warning pages."""
+    cj = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+    opener.addheaders = [('User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36')]
+    
+    url = f"https://drive.google.com/uc?export=download&id={file_id}"
+    
+    try:
+        response = opener.open(url)
+        content_type = response.info().get_content_type()
+        
+        # Check if Google Drive returned HTML (confirmation/virus scan warning or quota limit error)
+        if 'text/html' in content_type:
+            content = response.read()
+            html_text = content.decode('utf-8', errors='ignore')
+            
+            # Search for confirm code
+            confirm_match = re.search(r'confirm=([A-Za-z0-9_]+)', html_text)
+            if not confirm_match:
+                confirm_match = re.search(r'"downloadUrl"\s*:\s*"[^"]*confirm=([A-Za-z0-9_]+)', html_text)
+                
+            if confirm_match:
+                confirm_code = confirm_match.group(1)
+                download_url = f"https://drive.google.com/uc?export=download&confirm={confirm_code}&id={file_id}"
+                response = opener.open(download_url)
+            else:
+                if "Quota exceeded" in html_text or "too many users have viewed" in html_text:
+                    raise Exception("Google Drive download quota exceeded for this file.")
+                raise Exception("Google Drive returned an HTML warning or error page instead of PDF.")
+        
+        # Retrieve size from content-length if available
+        total_size = response.info().get('Content-Length')
+        if total_size:
+            total_size = int(total_size)
+            
+        block_size = 1024 * 64
+        downloaded = 0
+        
+        # Ensure output directory exists
+        os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+        
+        with open(dest_path, 'wb') as f:
+            while True:
+                buffer = response.read(block_size)
+                if not buffer:
+                    break
+                downloaded += len(buffer)
+                f.write(buffer)
+                
+                # Update progress bar
+                if total_size:
+                    percent = int(downloaded * 100 / total_size)
+                    bar = '#' * (percent // 5) + '-' * (20 - percent // 5)
+                    print(f"\r[{bar}] {percent}% ({downloaded / (1024*1024):.2f}MB / {total_size / (1024*1024):.2f}MB)", end='', flush=True)
+                else:
+                    print(f"\rDownloaded {downloaded / (1024*1024):.2f}MB", end='', flush=True)
+            print()
+            
+        # Validate that we actually got a PDF file
+        if os.path.exists(dest_path) and os.path.getsize(dest_path) > 0:
+            with open(dest_path, 'rb') as f:
+                header = f.read(4)
+                if header != b'%PDF':
+                    # Clean up invalid file
+                    f.seek(0)
+                    err_content = f.read(2048).decode('utf-8', errors='ignore')
+                    os.remove(dest_path)
+                    if "Quota exceeded" in err_content:
+                        raise Exception("Google Drive download quota exceeded for this file.")
+                    raise Exception("Downloaded content is not a valid PDF file.")
+            return True
+        else:
+            raise Exception("Empty file downloaded.")
+            
+    except Exception as e:
+        print(f"\nError: {e}")
+        if os.path.exists(dest_path):
+            try:
+                os.remove(dest_path)
+            except:
+                pass
+        return False
+
+def main(date_choice=None):
+    target_url = "https://dailyepaper.in/loksatta-newspaper-free-download-2026/"
+    local_sample = "Loksatta Newspaper Today Download After 07_00 AM.html"
+    
+    # Read HTML content
+    html_content = get_html_content(target_url, local_sample)
+    
+    # Parse HTML for Loksatta dates & links
+    parser = LoksattaParser()
+    parser.feed(html_content)
+    
+    if not parser.links:
+        print("No Loksatta Newspaper download links found. Check if the page format has changed.")
+        sys.exit(1)
+        
+    print(f"Found {len(parser.links)} available newspaper editions.\n")
+    
+    # Save files inside the project directory under Downloaded_Newspapers/Loksatta
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    output_dir = os.path.join(script_dir, "Downloaded_Newspapers", "Loksatta")
+    
+    if date_choice is not None:
+        selected_indices = parse_selection(date_choice, len(parser.links), parser.links)
+        if not selected_indices:
+            print(f"Invalid date choice: {date_choice}")
+            return
+        print(f"\nSelected {len(selected_indices)} file(s) for download.")
+        print(f"Saving files to folder: '{output_dir}'\n")
+        success_count = 0
+        for index in selected_indices:
+            date_str, drive_url, file_id = parser.links[index]
+            clean_date = date_str.replace(" ", "-")
+            filename = f"Loksatta_{clean_date}.pdf"
+            dest_path = os.path.join(output_dir, filename)
+            print(f"Downloading Loksatta for {date_str}...")
+            success = download_file_from_gdrive(file_id, dest_path)
+            if success:
+                print(f"Saved: {dest_path}\n")
+                success_count += 1
+            else:
+                print(f"Failed to download for date: {date_str}\n")
+        print(f"Done! Successfully downloaded {success_count}/{len(selected_indices)} files.\n")
+        return
+
+    offset = 0
+    page_size = 15
+    
+    while True:
+        # Display batch of available dates
+        limit = min(offset + page_size, len(parser.links))
+        print("Available Loksatta ePaper Dates:")
+        print("-" * 50)
+        for idx in range(offset, limit):
+            date_str, _, _ = parser.links[idx]
+            print(f"  [{idx + 1:2d}]  {date_str}")
+        print("-" * 50)
+        
+        remaining = len(parser.links) - limit
+        menu_ops = []
+        if remaining > 0:
+            menu_ops.append(f"'more' to view older dates (shows next {min(page_size, remaining)})")
+        menu_ops.append("'q' to quit")
+        
+        print(f"Options: {', '.join(menu_ops)}")
+        print("Selections: number (e.g. '1'), range (e.g. '1-5'), list (e.g. '1,3,5'), 'latest', or 'all'")
+        
+        user_choice = input("\nEnter your choice: ").strip()
+        
+        if not user_choice:
+            continue
+            
+        if user_choice.lower() in ['q', 'quit', 'exit']:
+            print("Exiting...")
+            break
+            
+        if user_choice.lower() == 'more':
+            if remaining > 0:
+                offset += page_size
+            else:
+                print("No more older dates available.")
+            print()
+            continue
+            
+        # Parse choices
+        selected_indices = parse_selection(user_choice, len(parser.links), parser.links)
+        
+        if not selected_indices:
+            print("Invalid input. Please try again.\n")
+            continue
+            
+        # Download files
+        print(f"\nSelected {len(selected_indices)} file(s) for download.")
+        print(f"Saving files to folder: '{output_dir}'\n")
+        
+        success_count = 0
+        for index in selected_indices:
+            date_str, drive_url, file_id = parser.links[index]
+            # Convert date to standard filename (e.g. 16 Jul 2026 -> Loksatta_16-Jul-2026.pdf)
+            clean_date = date_str.replace(" ", "-")
+            filename = f"Loksatta_{clean_date}.pdf"
+            dest_path = os.path.join(output_dir, filename)
+            
+            print(f"Downloading Loksatta for {date_str}...")
+            success = download_file_from_gdrive(file_id, dest_path)
+            if success:
+                print(f"Saved: {dest_path}\n")
+                success_count += 1
+            else:
+                print(f"Failed to download for date: {date_str}\n")
+                
+        print(f"Done! Successfully downloaded {success_count}/{len(selected_indices)} files.\n")
+        
+        next_action = input("Do you want to download other dates? (y/n): ").strip().lower()
+        if next_action not in ['y', 'yes']:
+            print("Exiting...")
+            break
+        print()
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nProgram interrupted by user. Exiting...")
+        sys.exit(0)
