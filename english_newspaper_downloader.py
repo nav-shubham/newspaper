@@ -16,29 +16,74 @@ class EnglishNewspapersParser(HTMLParser):
     def __init__(self):
         super().__init__()
         self.papers = []  # List of tuples: (name, page_url)
+        # State for new card-grid layout (.dep-news-card)
+        self.card_div_depth = 0
+        self.div_text_stack = []
+        self.card_div_texts = []
+        self.in_card_link = False
+        # State for legacy table layout (<td> + .wptb-text-container)
         self.in_td = False
         self.in_text_container = False
         self.current_name = ""
         self.current_url = None
 
+    @staticmethod
+    def _normalize_name(text):
+        name = text.replace('\xa0', ' ')
+        return re.sub(r'\s+', ' ', name).strip()
+
     def handle_starttag(self, tag, attrs):
         attrs_dict = dict(attrs)
+        classes = attrs_dict.get('class', '').split()
+
+        if tag == 'div' and 'dep-news-card' in classes and self.card_div_depth == 0:
+            self.card_div_depth = 1
+            self.div_text_stack = [""]
+            self.card_div_texts = []
+            self.in_card_link = False
+            self.current_url = None
+            return
+
+        if self.card_div_depth > 0:
+            if tag == 'div':
+                self.card_div_depth += 1
+                self.div_text_stack.append("")
+            elif tag == 'a':
+                self.in_card_link = True
+                if not self.current_url:
+                    self.current_url = attrs_dict.get('href', '')
+            return
+
         if tag == 'td':
             self.in_td = True
             self.current_name = ""
             self.current_url = None
-        elif self.in_td and tag == 'div' and 'wptb-text-container' in attrs_dict.get('class', ''):
+        elif self.in_td and tag == 'div' and 'wptb-text-container' in classes:
             self.in_text_container = True
         elif self.in_td and tag == 'a':
             self.current_url = attrs_dict.get('href', '')
 
     def handle_endtag(self, tag):
+        if self.card_div_depth > 0:
+            if tag == 'a':
+                self.in_card_link = False
+            elif tag == 'div':
+                text = self._normalize_name(self.div_text_stack.pop())
+                if text:
+                    self.card_div_texts.append(text)
+                self.card_div_depth -= 1
+                if self.card_div_depth == 0:
+                    if self.card_div_texts and self.current_url:
+                        # Last non-empty div inside the card holds the newspaper name (after the badge initials)
+                        self.papers.append((self.card_div_texts[-1], self.current_url))
+                    self.card_div_texts = []
+                    self.current_url = None
+                    self.in_card_link = False
+            return
+
         if tag == 'td':
             self.in_td = False
-            name = self.current_name.strip()
-            # Normalize whitespace and clean up special characters/NBSPs
-            name = re.sub(r'\s+', ' ', name).strip()
-            name = name.replace('\xa0', '').strip()
+            name = self._normalize_name(self.current_name)
             if name and self.current_url:
                 self.papers.append((name, self.current_url))
             self.current_name = ""
@@ -47,7 +92,10 @@ class EnglishNewspapersParser(HTMLParser):
             self.in_text_container = False
 
     def handle_data(self, data):
-        if self.in_td and self.in_text_container:
+        if self.card_div_depth > 0:
+            if not self.in_card_link and self.div_text_stack:
+                self.div_text_stack[-1] += data
+        elif self.in_td and self.in_text_container:
             self.current_name += data
 
 

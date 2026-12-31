@@ -11,8 +11,10 @@ if sys.stdout.encoding and sys.stdout.encoding.lower() != 'utf-8':
     except Exception:
         pass
 
+from pathlib import Path
+
 # Define directories
-SOURCE_DIR = r"C:\Users\Shubham Kadam\Downloads\Telegram Desktop"
+SOURCE_DIR = str(Path.home() / "Downloads" / "Telegram Desktop")
 script_dir = os.path.dirname(os.path.abspath(__file__))
 DEST_DIR = os.path.join(script_dir, "Downloaded_Newspapers", "English_Papers")
 
